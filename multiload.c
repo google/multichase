@@ -89,8 +89,12 @@ typedef enum { RUN_CHASE, RUN_BANDWIDTH, RUN_CHASE_LOADED } test_type_t;
 static volatile uint64_t use_result_dummy = 0x0123456789abcdef;
 
 typedef struct {
-  size_t read_weight;   // cachelines read per loop step
-  size_t write_weight;  // cachelines written non-temporally per loop step
+  size_t read_weight;         // cachelines read per loop step
+  size_t write_weight;        // cachelines written non-temporally per loop step
+  size_t block_size;          // bytes; the unit of locality
+  size_t accesses_per_block;  // cachelines visited in each block
+  size_t access_stride;       // cachelines between accesses within a block
+  size_t block_stride;        // blocks between consecutively visited blocks
 } configurable_access_args;
 
 static size_t default_page_size;
@@ -736,6 +740,16 @@ static size_t configurable_access_section_size(size_t total_memory,
   return buf_bytes - (buf_bytes % DEF_CACHELINE);
 }
 
+// Used to verify stride wrap periods cover blocks without revisiting lines.
+static size_t gcd(size_t x, size_t y) {
+  while (y != 0) {
+    size_t t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
 static void validate_configurable_access(const configurable_access_args *args,
                                          size_t total_memory) {
   size_t num_buffers = args->read_weight + args->write_weight;
@@ -747,6 +761,35 @@ static void validate_configurable_access(const configurable_access_args *args,
             "write template.\n",
             num_buffers, CONFIGURABLE_ACCESS_WRITE_SRC_BYTES);
     exit(1);
+  }
+
+  if (args->block_size % DEF_CACHELINE != 0 ||
+      section_size < args->block_size) {
+    fprintf(stderr,
+            "Error: block_size (%zu) must be a multiple of %zu and fit in the "
+            "%zu-byte per-buffer section (increase -m).\n",
+            args->block_size, DEF_CACHELINE, section_size);
+    exit(1);
+  }
+
+  size_t num_blocks = section_size / args->block_size;
+  size_t stride_bytes = args->access_stride * DEF_CACHELINE;
+  size_t period = args->block_size / gcd(stride_bytes, args->block_size);
+  if (args->accesses_per_block > period && verbosity > 0) {
+    fprintf(stderr,
+            "Warning: accesses_per_block (%zu) exceeds the %zu distinct "
+            "cachelines reachable with block_size %zu and access_stride %zu; "
+            "lines will be revisited.\n",
+            args->accesses_per_block, period, args->block_size,
+            args->access_stride);
+  }
+
+  size_t g = gcd(args->block_stride % num_blocks, num_blocks);
+  if (g != 1 && verbosity > 0) {
+    fprintf(stderr,
+            "Warning: block_stride (%zu) shares a factor of %zu with the %zu "
+            "blocks per buffer; a pass will visit only %zu of them.\n",
+            args->block_stride, g, num_blocks, num_blocks / g);
   }
 }
 
@@ -780,8 +823,10 @@ static inline __attribute__((always_inline)) void nt_store_cacheline(
 #endif
 }
 
-// Splits the thread arena into R + W equal buffers. At every cacheline index,
-// in order, it reads R buffers and then non-temporally writes the other W.
+// Splits the thread arena into R + W equal buffers. Each pass visits every
+// block once (#block_stride blocks apart) and #accesses_per_block cachelines in
+// each (#access_stride lines apart). At each step it reads R buffers and then
+// non-temporally writes the other W. Defaults visit every line in order.
 static void load_configurable_access(per_thread_t *t) {
   // 1. Split the arena into R + W equal, cacheline-aligned buffers.
   const configurable_access_args *args = t->x.access_args;
@@ -792,7 +837,13 @@ static void load_configurable_access(per_thread_t *t) {
       configurable_access_section_size(t->x.load_total_memory, num_buffers);
   const size_t section_words = section_size / sizeof(uint64_t);
   const size_t line_words = DEF_CACHELINE / sizeof(uint64_t);
-  uint64_t load_bites = (uint64_t)section_size * num_buffers;
+  const size_t num_blocks = section_size / args->block_size;
+  const size_t block_words = args->block_size / sizeof(uint64_t);
+  const size_t stride_words = (args->access_stride * line_words) % block_words;
+  const size_t block_stride = args->block_stride % num_blocks;
+  const size_t accesses_per_block = args->accesses_per_block;
+  uint64_t load_bites =
+      (uint64_t)num_blocks * accesses_per_block * DEF_CACHELINE * num_buffers;
 
   // Align arena start up to a cacheline boundary (no-op if already aligned).
   const uintptr_t align_mask = DEF_CACHELINE - 1;
@@ -817,7 +868,6 @@ static void load_configurable_access(per_thread_t *t) {
 
   do {
     CHECK_DUTY_CYCLE(interval_ns, active_ns)
-
     // Rotate buffer roles each pass: bufs[0..R-1] are read, [R..R+W-1] written.
     uint64_t *bufs[CONFIGURABLE_ACCESS_MAX_BUFFERS];
     for (size_t role = 0; role < num_buffers; ++role) {
@@ -825,18 +875,30 @@ static void load_configurable_access(per_thread_t *t) {
       bufs[role] = first_buf + buf * section_words;
     }
 
-    size_t accesses = 0;
-    for (size_t i = 0; i < section_words; i += line_words) {
-      // One delay per two cachelines, as in stream-triad-nontemporal.
-      if (accesses++ % 2 == 0) delay_until_iteration(delay);
+    size_t block = 0, accesses = 0;
+    for (size_t blocks_visited = 0; blocks_visited < num_blocks;
+         ++blocks_visited) {
+      size_t offset_in_block = 0;
+      for (size_t access = 0; access < accesses_per_block; ++access) {
+        const size_t i = block * block_words + offset_in_block;
 
-      // Issue reads first.
-      for (size_t r = 0; r < read_weight; ++r) sum += bufs[r][i];
+        // One delay per two cachelines, as in stream-triad-nontemporal.
+        if (accesses++ % 2 == 0) delay_until_iteration(delay);
 
-      const uint64_t *src = write_src + i % src_words;
-      for (size_t w = read_weight; w < num_buffers; ++w) {
-        nt_store_cacheline(bufs[w] + i, src);
+        // Issue reads first.
+        for (size_t r = 0; r < read_weight; ++r) sum += bufs[r][i];
+
+        const uint64_t *src = write_src + i % src_words;
+        for (size_t w = read_weight; w < num_buffers; ++w) {
+          nt_store_cacheline(bufs[w] + i, src);
+        }
+
+        offset_in_block += stride_words;
+        if (offset_in_block >= block_words) offset_in_block -= block_words;
       }
+
+      block += block_stride;
+      if (block >= num_blocks) block -= num_blocks;
     }
 
     if (++pass == num_buffers) pass = 0;
@@ -917,7 +979,7 @@ static const chase_t memloads[] = {
         .base_object_size = sizeof(void *),
         .name = "configurable-access",
         .usage1 = "configurable-access",
-        .usage2 = "Streaming load with a configurable R:W ratio",
+        .usage2 = "Configurable R:W ratio and locality (see --access-ratio)",
         .requires_arg = 0,
         .parallelism = 0,
     }};
@@ -1080,6 +1142,10 @@ int main(int argc, char **argv) {
   configurable_access_args access_args = {
       .read_weight = 2,
       .write_weight = 1,
+      .block_size = DEF_CACHELINE,
+      .accesses_per_block = 1,
+      .access_stride = 1,
+      .block_stride = 1,
   };
 
   default_page_size = page_size = get_native_page_size();
@@ -1091,9 +1157,19 @@ int main(int argc, char **argv) {
 
   setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
 
-  enum { OPT_ACCESS_RATIO = 1000 };
+  enum {
+    OPT_ACCESS_RATIO = 1000,
+    OPT_BLOCK_SIZE,
+    OPT_ACCESSES_PER_BLOCK,
+    OPT_ACCESS_STRIDE,
+    OPT_BLOCK_STRIDE,
+  };
   static struct option long_options[] = {
       {"access-ratio", required_argument, 0, OPT_ACCESS_RATIO},
+      {"block-size", required_argument, 0, OPT_BLOCK_SIZE},
+      {"accesses-per-block", required_argument, 0, OPT_ACCESSES_PER_BLOCK},
+      {"access-stride", required_argument, 0, OPT_ACCESS_STRIDE},
+      {"block-stride", required_argument, 0, OPT_BLOCK_STRIDE},
       {0, 0, 0, 0}};
   int option_index = 0;
 
@@ -1339,6 +1415,39 @@ int main(int argc, char **argv) {
         access_args.write_weight = w;
         break;
       }
+      case OPT_BLOCK_SIZE:
+        if (parse_mem_arg(optarg, &access_args.block_size) ||
+            access_args.block_size == 0) {
+          fprintf(stderr,
+                  "Error: block_size must be a positive integer (suffixed with "
+                  "k, m, or g)\n");
+          exit(1);
+        }
+        break;
+      case OPT_ACCESSES_PER_BLOCK:
+        if (parse_mem_arg(optarg, &access_args.accesses_per_block) ||
+            access_args.accesses_per_block == 0) {
+          fprintf(stderr,
+                  "Error: accesses_per_block must be a positive integer\n");
+          exit(1);
+        }
+        break;
+      case OPT_ACCESS_STRIDE:
+        if (parse_mem_arg(optarg, &access_args.access_stride) ||
+            access_args.access_stride == 0) {
+          fprintf(stderr, "Error: access_stride must be a positive integer\n");
+          exit(1);
+        }
+        break;
+      case OPT_BLOCK_STRIDE:
+        if (parse_mem_arg(optarg, &access_args.block_stride) ||
+            access_args.block_stride == 0) {
+          fprintf(stderr,
+                  "Error: block_stride must be a positive integer (suffixed "
+                  "with k, m, or g)\n");
+          exit(1);
+        }
+        break;
       default:
         goto usage;
     }
@@ -1437,6 +1546,19 @@ int main(int argc, char **argv) {
         "      --access-ratio R:W  read:write ratio (non-temporal writes),\n"
         "                          1 <= R + W <= %d (default 2:1)\n",
         CONFIGURABLE_ACCESS_MAX_BUFFERS);
+    fprintf(stderr,
+            "      --block-size <N>          Size of blocks for locality in "
+            "bytes (default %zu)\n",
+            DEF_CACHELINE);
+    fprintf(stderr,
+            "      --accesses-per-block <N>  Number of accesses per block in "
+            "#cachelines (default 1)\n");
+    fprintf(stderr,
+            "      --access-stride <N>       Stride between accesses in "
+            "#cachelines (default 1)\n");
+    fprintf(stderr,
+            "      --block-stride <N>        Stride between blocks in #blocks "
+            "(default 1)\n");
 
     exit(1);
   }
@@ -1499,6 +1621,10 @@ int main(int argc, char **argv) {
     if (memload->fn == load_configurable_access) {
       printf("access_ratio = %zu:%zu\n", access_args.read_weight,
              access_args.write_weight);
+      printf("block_size = %zu\n", access_args.block_size);
+      printf("accesses_per_block = %zu\n", access_args.accesses_per_block);
+      printf("access_stride = %zu\n", access_args.access_stride);
+      printf("block_stride = %zu\n", access_args.block_stride);
     }
     if (run_test_type == RUN_CHASE) printf("run_test_type = RUN_CHASE\n");
     if (run_test_type == RUN_BANDWIDTH)
