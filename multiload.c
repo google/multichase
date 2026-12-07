@@ -15,10 +15,12 @@
 #include <alloca.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,6 +88,11 @@
 typedef enum { RUN_CHASE, RUN_BANDWIDTH, RUN_CHASE_LOADED } test_type_t;
 static volatile uint64_t use_result_dummy = 0x0123456789abcdef;
 
+typedef struct {
+  size_t read_weight;   // cachelines read per loop step
+  size_t write_weight;  // cachelines written non-temporally per loop step
+} configurable_access_args;
+
 static size_t default_page_size;
 static size_t page_size;
 static bool use_thp;
@@ -133,6 +140,7 @@ typedef union {
     uint64_t load_interval_ns;  // total interval in ns
     uint64_t load_active_ns;    // active duration in ns
     int fd;                     // file descriptor for arena initialization
+    configurable_access_args *access_args;
   } x;
 } per_thread_t;
 
@@ -709,6 +717,136 @@ static void load_stream_sum(per_thread_t *t) {
 }
 
 //--------------------------------------------------------------------------------------------------------
+// Configurable-access: streaming load with an arbitrary R:W cacheline ratio.
+//
+// Copy 4 KiB from the arena for writes to preserve data characteristics.
+#define CONFIGURABLE_ACCESS_WRITE_SRC_BYTES 4096
+#define CONFIGURABLE_ACCESS_MAX_BUFFERS 32
+
+// Bytes in each of #num_buffers buffers. Reserves one cacheline to align
+// load_arena if -O (byte offset flag) is unaligned.
+// Returns 0 if insufficient space for write template.
+static size_t configurable_access_section_size(size_t total_memory,
+                                               size_t num_buffers) {
+  if (total_memory < DEF_CACHELINE + CONFIGURABLE_ACCESS_WRITE_SRC_BYTES)
+    return 0;
+
+  // Round down to a cacheline multiple (returns 0 if < 1 cacheline per buffer).
+  size_t buf_bytes = (total_memory - DEF_CACHELINE) / num_buffers;
+  return buf_bytes - (buf_bytes % DEF_CACHELINE);
+}
+
+static void validate_configurable_access(const configurable_access_args *args,
+                                         size_t total_memory) {
+  size_t num_buffers = args->read_weight + args->write_weight;
+  size_t section_size =
+      configurable_access_section_size(total_memory, num_buffers);
+  if (section_size == 0) {
+    fprintf(stderr,
+            "Error: -m is too small to fit %zu cacheline buffers and the %uB "
+            "write template.\n",
+            num_buffers, CONFIGURABLE_ACCESS_WRITE_SRC_BYTES);
+    exit(1);
+  }
+}
+
+// Non-temporally stores all 64 bytes of a cacheline from src to line.
+static inline __attribute__((always_inline)) void nt_store_cacheline(
+    uint64_t *line, const uint64_t *src) {
+#if defined(__aarch64__)
+  // Two 32B NEON non-temporal store pairs
+  asm volatile(
+      "ldp q0, q1, [%1]\n\t"
+      "ldp q2, q3, [%1, #32]\n\t"
+      "stnp q0, q1, [%0]\n\t"
+      "stnp q2, q3, [%0, #32]" ::"r"(line),
+      "r"(src)
+      : "v0", "v1", "v2", "v3", "memory");
+#elif defined(__x86_64__)
+  // Four 16B SSE non-temporal stores.
+  asm volatile(
+      "movdqu (%1), %%xmm0\n\t"
+      "movdqu 16(%1), %%xmm1\n\t"
+      "movdqu 32(%1), %%xmm2\n\t"
+      "movdqu 48(%1), %%xmm3\n\t"
+      "movntdq %%xmm0, (%0)\n\t"
+      "movntdq %%xmm1, 16(%0)\n\t"
+      "movntdq %%xmm2, 32(%0)\n\t"
+      "movntdq %%xmm3, 48(%0)" ::"r"(line),
+      "r"(src)
+      : "xmm0", "xmm1", "xmm2", "xmm3", "memory");
+#else
+  memcpy(line, src, DEF_CACHELINE);
+#endif
+}
+
+// Splits the thread arena into R + W equal buffers. At every cacheline index,
+// in order, it reads R buffers and then non-temporally writes the other W.
+static void load_configurable_access(per_thread_t *t) {
+  // 1. Split the arena into R + W equal, cacheline-aligned buffers.
+  const configurable_access_args *args = t->x.access_args;
+  const size_t read_weight = args->read_weight;
+  const size_t num_buffers = read_weight + args->write_weight;
+
+  const size_t section_size =
+      configurable_access_section_size(t->x.load_total_memory, num_buffers);
+  const size_t section_words = section_size / sizeof(uint64_t);
+  const size_t line_words = DEF_CACHELINE / sizeof(uint64_t);
+  uint64_t load_bites = (uint64_t)section_size * num_buffers;
+
+  // Align arena start up to a cacheline boundary (no-op if already aligned).
+  const uintptr_t align_mask = DEF_CACHELINE - 1;
+  uint64_t *first_buf =
+      (uint64_t *)(((uintptr_t)t->x.load_arena + align_mask) & ~align_mask);
+
+  // 2. Snapshot the first 4 KiB to write from.
+  const size_t src_words =
+      CONFIGURABLE_ACCESS_WRITE_SRC_BYTES / sizeof(uint64_t);
+  uint64_t write_src[CONFIGURABLE_ACCESS_WRITE_SRC_BYTES / sizeof(uint64_t)]
+      __attribute__((aligned(DEF_CACHELINE)));
+  memcpy(write_src, first_buf, sizeof(write_src));
+
+  // 3. Cache loop and pacing state in locals.
+  const uint64_t delay = t->x.delay;
+  uint64_t sum = 0;
+  size_t pass = 0;
+
+  LOAD_MEMORY_INIT_MIBPS
+  uint64_t interval_ns = t->x.load_interval_ns;
+  uint64_t active_ns = t->x.load_active_ns;
+
+  do {
+    CHECK_DUTY_CYCLE(interval_ns, active_ns)
+
+    // Rotate buffer roles each pass: bufs[0..R-1] are read, [R..R+W-1] written.
+    uint64_t *bufs[CONFIGURABLE_ACCESS_MAX_BUFFERS];
+    for (size_t role = 0; role < num_buffers; ++role) {
+      size_t buf = (pass + num_buffers - read_weight + role) % num_buffers;
+      bufs[role] = first_buf + buf * section_words;
+    }
+
+    size_t accesses = 0;
+    for (size_t i = 0; i < section_words; i += line_words) {
+      // One delay per two cachelines, as in stream-triad-nontemporal.
+      if (accesses++ % 2 == 0) delay_until_iteration(delay);
+
+      // Issue reads first.
+      for (size_t r = 0; r < read_weight; ++r) sum += bufs[r][i];
+
+      const uint64_t *src = write_src + i % src_words;
+      for (size_t w = read_weight; w < num_buffers; ++w) {
+        nt_store_cacheline(bufs[w] + i, src);
+      }
+    }
+
+    if (++pass == num_buffers) pass = 0;
+    use_result_dummy += sum;
+
+    LOAD_MEMORY_SAMPLE_MIBPS
+  } while (1);
+}
+
+//--------------------------------------------------------------------------------------------------------
 static const chase_t memloads[] = {
     // the default must be first
     {
@@ -771,6 +909,15 @@ static const chase_t memloads[] = {
         .name = "stream-triad-nontemporal-injection-delay",
         .usage1 = "stream-triad-nontemporal-injection-delay",
         .usage2 = "2:1 rd:wr - lmbench stream triad with nontemporal hint",
+        .requires_arg = 0,
+        .parallelism = 0,
+    },
+    {
+        .fn = load_configurable_access,
+        .base_object_size = sizeof(void *),
+        .name = "configurable-access",
+        .usage1 = "configurable-access",
+        .usage2 = "Streaming load with a configurable R:W ratio",
         .requires_arg = 0,
         .parallelism = 0,
     }};
@@ -930,6 +1077,10 @@ int main(int argc, char **argv) {
   uint64_t param_active_us = 0;
   const char *init_file = NULL;
   int fd = -1;
+  configurable_access_args access_args = {
+      .read_weight = 2,
+      .write_weight = 1,
+  };
 
   default_page_size = page_size = get_native_page_size();
 
@@ -940,8 +1091,15 @@ int main(int argc, char **argv) {
 
   setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
 
-  while ((c = getopt(argc, argv,
-                     "ac:d:l:f:F:p:HLm:n:oO:s:T:t:vXyW:i:u:")) != -1) {
+  enum { OPT_ACCESS_RATIO = 1000 };
+  static struct option long_options[] = {
+      {"access-ratio", required_argument, 0, OPT_ACCESS_RATIO},
+      {0, 0, 0, 0}};
+  int option_index = 0;
+
+  while ((c = getopt_long(argc, argv,
+                          "ac:d:l:f:F:p:HLm:n:oO:s:T:t:vXyW:i:u:",
+                          long_options, &option_index)) != -1) {
     switch (c) {
       case 'a':
         print_average = 1;
@@ -1166,6 +1324,21 @@ int main(int argc, char **argv) {
           exit(1);
         }
         break;
+      case OPT_ACCESS_RATIO: {
+        size_t r = 0, w = 0;
+        if (sscanf(optarg, "%zu:%zu", &r, &w) != 2 || r + w == 0 ||
+            r > CONFIGURABLE_ACCESS_MAX_BUFFERS ||
+            w > CONFIGURABLE_ACCESS_MAX_BUFFERS ||
+            r + w > CONFIGURABLE_ACCESS_MAX_BUFFERS) {
+          fprintf(stderr,
+                  "Error: access_ratio must be R:W with 1 <= R + W <= %d\n",
+                  CONFIGURABLE_ACCESS_MAX_BUFFERS);
+          exit(1);
+        }
+        access_args.read_weight = r;
+        access_args.write_weight = w;
+        break;
+      }
       default:
         goto usage;
     }
@@ -1257,6 +1430,14 @@ int main(int argc, char **argv) {
             "-i interval_us total interval in microseconds for duty cycle\n");
     fprintf(stderr,
             "-u active_us   active duration in microseconds for duty cycle\n");
+    fprintf(stderr, "\n");
+    fprintf(stderr, "Options for configurable-access:\n");
+    fprintf(
+        stderr,
+        "      --access-ratio R:W  read:write ratio (non-temporal writes),\n"
+        "                          1 <= R + W <= %d (default 2:1)\n",
+        CONFIGURABLE_ACCESS_MAX_BUFFERS);
+
     exit(1);
   }
 
@@ -1315,6 +1496,10 @@ int main(int argc, char **argv) {
     if (fd != -1) {
       printf("file = %s\n", init_file);
     }
+    if (memload->fn == load_configurable_access) {
+      printf("access_ratio = %zu:%zu\n", access_args.read_weight,
+             access_args.write_weight);
+    }
     if (run_test_type == RUN_CHASE) printf("run_test_type = RUN_CHASE\n");
     if (run_test_type == RUN_BANDWIDTH)
       printf("run_test_type = RUN_BANDWIDTH\n");
@@ -1323,6 +1508,10 @@ int main(int argc, char **argv) {
   }
 
   rng_init(1);
+
+  if (memload->fn == load_configurable_access) {
+    validate_configurable_access(&access_args, genchase_args.total_memory);
+  }
 
   if (run_test_type != RUN_BANDWIDTH) {
     generate_chase_mixer(&genchase_args, nr_threads * chase->parallelism);
@@ -1368,6 +1557,7 @@ int main(int argc, char **argv) {
     thread_data[i].x.load_interval_ns = param_interval_us * 1000;
     thread_data[i].x.load_active_ns = param_active_us * 1000;
     thread_data[i].x.fd = fd;
+    thread_data[i].x.access_args = &access_args;
 
     if (run_test_type == RUN_CHASE_LOADED) {
       if (i == 0) {
